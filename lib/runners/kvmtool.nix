@@ -1,5 +1,6 @@
 { pkgs
 , microvmConfig
+, linuxTarget
 , ...
 }:
 
@@ -12,7 +13,7 @@ let
     hostName preStart user
     vcpu mem balloon initialBalloonMem hotplugMem hotpluggedMem interfaces volumes shares devices vsock
     kernel initrdPath credentialFiles
-    storeDisk storeOnDisk;
+    storeDisk storeOnDisk storeDiskDirect;
 in {
   preStart = ''
     ${preStart}
@@ -38,13 +39,15 @@ in {
         "-c" (toString vcpu)
         "--console" "serial"
         "--rng"
-        "-k" (lib.escapeShellArg "${kernel}/${pkgs.stdenv.hostPlatform.linux-kernel.target}")
+        "-k" (lib.escapeShellArg "${kernel}/${linuxTarget}")
         "-i" initrdPath
         "-p" (lib.escapeShellArg "console=ttyS0 reboot=k panic=1 ${toString microvmConfig.kernelParams}")
       ]
       ++
       lib.optionals storeOnDisk [
-        "-d" (lib.escapeShellArg "${storeDisk},ro")
+        "-d" (lib.escapeShellArg "${storeDisk}${
+          lib.optionalString storeDiskDirect ",direct"
+        },ro")
       ]
       ++
       lib.optionals balloon [ "--balloon" ]
