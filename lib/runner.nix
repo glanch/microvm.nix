@@ -14,8 +14,10 @@ let
     inherit microvmConfig hypervisorConfig;
   }) openMacvtapFds macvtapFds;
 
+  linuxTarget = pkgs.linux.target or pkgs.stdenv.hostPlatform.linux-kernel.target;
+
   hypervisorConfig = import (./runners + "/${microvmConfig.hypervisor}.nix") {
-    inherit pkgs microvmConfig macvtapFds withDriveLetters extractOptValues extractParamValue;
+    inherit pkgs microvmConfig macvtapFds withDriveLetters extractOptValues extractParamValue linuxTarget;
   };
 
   inherit (hypervisorConfig) command canShutdown shutdownCommand;
@@ -180,7 +182,7 @@ let
           ''
         }
 
-        exec ${execArg} ${command} ''${runtime_args:-}
+        exec ${execArg} ${command} ''${runtime_args:-} "$@"
       '';
     }
     // lib.optionalAttrs canShutdown {
@@ -209,7 +211,7 @@ let
   ) binScripts;
 in
 
-vmHostPackages.buildPackages.runCommand "microvm-${microvmConfig.hypervisor}-${hostName}"
+vmHostPackages.buildPackages.runCommandLocal "microvm-${microvmConfig.hypervisor}-${hostName}"
 {
   # for `nix run`
   meta.mainProgram = "microvm-run";
@@ -255,7 +257,8 @@ vmHostPackages.buildPackages.runCommand "microvm-${microvmConfig.hypervisor}-${h
 
 
   ${lib.concatMapStrings ({ tag, socket, source, proto, ... }:
-      lib.optionalString (proto == "virtiofs") ''
+      # DAX shares on crosvm have no socket: they run no virtiofsd.
+      lib.optionalString (proto == "virtiofs" && socket != null) ''
         mkdir -p $out/share/microvm/virtiofs/${tag}
         echo "${socket}" > $out/share/microvm/virtiofs/${tag}/socket
         echo "${source}" > $out/share/microvm/virtiofs/${tag}/source

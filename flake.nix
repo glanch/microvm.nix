@@ -20,17 +20,18 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
     in {
       apps = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          guestSystem = if nixpkgs.lib.hasSuffix "-darwin" system then nixpkgs.lib.replaceString "-darwin" "-linux" system else system;
           nixosToApp = configFile: {
             type = "app";
             program = "${(import configFile {
-              inherit self nixpkgs system;
+              inherit self nixpkgs;
+              system = guestSystem;
             }).config.microvm.declaredRunner}/bin/microvm-run";
           };
         in {
@@ -84,6 +85,7 @@
           inherit (pkgs) lib;
         in {
           build-microvm = pkgs.callPackage ./pkgs/build-microvm.nix { inherit self; };
+          inherit (pkgs) cloud-hypervisor-graphics;
           doc = pkgs.callPackage ./pkgs/doc.nix { };
           microvm = pkgs.callPackage ./pkgs/microvm-command.nix { };
           # all compilation-heavy packages that shall be prebuilt for a binary cache
@@ -152,9 +154,12 @@
       };
 
       defaultTemplate = self.templates.microvm;
-      templates.microvm = {
-        path = ./flake-template;
-        description = "Flake with MicroVMs";
+      templates = {
+        default = self.templates.microvm;
+        microvm = {
+          path = ./flake-template;
+          description = "Flake with MicroVMs";
+        };
       };
 
       nixosConfigurations =

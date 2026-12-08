@@ -2,6 +2,15 @@
 
 ## Unreleased: `main` branch
 
+* Runner scripts now forward command-line arguments to the hypervisor,
+  allowing extra VMM options for a single invocation with
+  `nix run .#my-microvm -- <args>`.
+
+* Declarative MicroVMs root their `booted` runner under
+  `/nix/var/nix/gcroots/microvm/booted-<name>`, as `microvm create`
+  already does for imperative ones, so garbage collection can no longer
+  remove `microvm-shutdown` from under a running VM (#633).
+
 * Shell scripts to setup virtiofsd, interfaces, and PCI devices for
   pass-through have moved from systemd units in the host to the `bin/`
   subdirectory of MicroVM packages. That means you can actually use
@@ -21,6 +30,14 @@
   `microvm.virtiofsd.group` and
   `microvm.virtiofsd.inodeFileHandles` and
   `microvm.virtiofsd.threadPoolSize` now.
+* Per-share virtiofsd options: `microvm.shares.*.posixAcl` and
+  `.extraArgs`, enabling per-share UID/GID remapping via
+  `--translate-uid` / `--translate-gid`.
+* Per-share **DAX** for virtiofs shares: `microvm.shares.*.dax` and
+  `.daxWindowSize`, supported on **alioth** and **crosvm**. On crosvm
+  such a share bypasses virtiofsd and is served by crosvm's own
+  built-in virtio-fs device, so `microvm.virtiofsd.warnOnIgnoredExtraArgs`
+  warns about `extraArgs` that no longer apply.
 * Add the [alioth VMM](https://github.com/google/alioth)
 * Fixes for the stratovirt VMM
 * New volume image files will be created with `truncate` instead of
@@ -29,6 +46,21 @@
   is no longer first copied into the build directory. A mount
   namespace is setup with bubblewrap instead. mkfs.erofs can now run
   multi-threaded.
+* `microvm.storeDiskErofsFlags` no longer includes `-Ededupe` by
+  default, so erofs store disks build multi-threaded by default. This
+  results in a much faster build for a slightly larger image.
+  `-Efragments` is kept as it is compatible with multi-threading. Add
+  `-Ededupe` back to favor small image size over build speed.
+* The store disk is now opened with O_DIRECT on crosvm, qemu,
+  cloud-hypervisor, kvmtool, and stratovirt to avoid double caching
+  in both the host and the guest. Set the new
+  `microvm.storeDiskDirect = false` to restore buffered reads.
+  Enabling it on an unsupported VMM is an error.
+* QEMU: fix guests with both `hotplugMem` and virtiofs shares freezing
+  after a while. QEMU only hands fd-backed MAP_SHARED RAM to vhost-user
+  backends, so virtiofsd could not see hot-plugged memory and eventually
+  exited with "no memory region for this address range". The virtio-mem
+  backend is now a shared memfd when shares are in use, like base RAM.
 
 ## 0.5.0 (2024-04-06)
 

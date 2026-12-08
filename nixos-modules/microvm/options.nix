@@ -118,7 +118,9 @@ in
       default = false;
       description = ''
         Whether to use hugepages as memory backend.
-        (Currently only respected if using cloud-hypervisor)
+        Supported by cloud-hypervisor and crosvm. On crosvm this only advises
+        the host kernel to use transparent hugepages; it does not reserve
+        hugepages or guarantee runtime usage of hugepages.
       '';
     };
 
@@ -151,7 +153,14 @@ in
         When "deflating" or decreasing the balloon the host can give the memory
         back to the VM.
 
-        virtio-mem is recommended over ballooning if supported by the hypervisor.
+        On QEMU, cloud-hypervisor and crosvm this also enables free page
+        reporting, so the guest hands memory it isn't using back to the host
+        even if the balloon is never inflated.
+
+        virtio-mem (see `hotplugMem`) is the better way to resize guest memory
+        where the hypervisor supports it (cloud-hypervisor, and QEMU with a
+        machine type other than `microvm`), but it doesn't replace free page
+        reporting, so the two are useful together.
       '';
       default = false;
       type = types.bool;
@@ -360,10 +369,24 @@ in
               Enable vhost-net for TAP interfaces.
 
               When enabled, packet processing is offloaded to the kernel's
-              vhost-net module instead of QEMU userspace, significantly
+              vhost-net module instead of hypervisor userspace, significantly
               improving network throughput (~10 Gbps vs ~1.5 Gbps).
 
-              Requires the vhost_net kernel module on the host.
+              Supported by QEMU and crosvm. Requires the vhost_net kernel
+              module and access to /dev/vhost-net on the host.
+            '';
+          };
+          offload = mkOption {
+            type = types.bool;
+            default = false;
+            description = ''
+              Enable the checksum and segmentation offloads
+              (`offload_csum`, `offload_tso`, `offload_ufo`) on the
+              cloud-hypervisor network device.
+
+              When false, cloud-hypervisor's default applies: on up to
+              v53, off since v54 because of CVE-2026-99999. Only enable
+              them on a host kernel with the fix for it.
             '';
           };
         };
@@ -382,10 +405,14 @@ in
           socket = mkOption {
             type = nullOr str;
             default =
-              if config.proto == "virtiofs"
+              if config.proto == "virtiofs" && !(config.dax && cfg.hypervisor == "crosvm")
               then "${hostName}-virtiofs-${config.tag}.sock"
               else null;
-            description = "Socket for communication with virtiofs daemon";
+            description = ''
+              Socket for communication with virtiofs daemon.
+
+              `null` for a DAX share on crosvm, which runs no virtiofsd.
+            '';
           };
           source = mkOption {
             type = nonEmptyStr;
@@ -415,12 +442,51 @@ in
             description = "Virtiofs caching policy for the file system, ignored when 9p is used";
             default = "auto";
           };
+          posixAcl = mkOption {
+            type = bool;
+            default = true;
+            description = ''
+              Pass `--posix-acl --xattr` to virtiofsd. Disable when using
+              `--translate-uid`/`--translate-gid` (asserted to be mutually exclusive
+              with `--posix-acl`, see asserts.nix).
+            '';
+          };
+          extraArgs = mkOption {
+            type = listOf str;
+            default = [];
+            description = "Extra arguments passed to virtiofsd for this share.";
+          };
+          dax = mkOption {
+            type = bool;
+            default = false;
+            description = ''
+              Enable DAX for this virtiofs share, letting the guest map file
+              contents directly from the host's page cache. Ignored unless
+              `proto` is `"virtiofs"`.
+
+              Only `alioth` and `crosvm` support this. virtiofsd cannot do
+              DAX, so on crosvm the share is served by crosvm's own built-in
+              virtio-fs device instead: it gets no `socket`, ignores
+              `extraArgs`, and cannot be `readOnly`.
+            '';
+          };
+          daxWindowSize = mkOption {
+            type = types.ints.positive;
+            default = 8192;
+            example = 4096;
+            description = ''
+              Size of the DAX window in megabytes, used when `dax = true`.
+
+              Only `alioth` honors this. The default matches the 8GiB
+              window that crosvm hard-codes.
+            '';
+          };
         };
       }));
     };
 
     devices = mkOption {
-      description = "PCI/USB devices that are passed from the host to the MicroVM";
+      description = "PCI/platform/USB devices that are passed from the host to the MicroVM";
       default = [];
       example = literalExpression /* nix */ ''
         [ {
@@ -436,12 +502,12 @@ in
           path = "vendorid=0xabcd,productid=0x0123";
         } ]
       '';
-      type = with types; listOf (submodule {
+      type = with types; listOf (submodule ({ config, ... }: {
         options = {
           bus = mkOption {
-            type = enum [ "pci" "usb" ];
+            type = enum [ "pci" "platform" "usb" ];
             description = ''
-              Device is either on the `pci` or the `usb` bus
+              Bus that identifies the host device.
             '';
           };
           path = mkOption {
@@ -473,8 +539,42 @@ in
               '';
             };
           };
+          crosvm = {
+            dtSymbol = mkOption {
+              type = nullOr str;
+              default = null;
+              description = "Device-tree symbol assigned to this device.";
+            };
+            guestAddress = mkOption {
+              type = nullOr str;
+              default = null;
+              description = "PCI address assigned to this device in the guest.";
+            };
+            iommu = mkOption {
+              type = enum [ "off" "viommu" "coiommu" ];
+              default = if config.bus == "platform" then "off" else "viommu";
+              defaultText = literalExpression ''if config.bus == "platform" then "off" else "viommu"'';
+              description = "Crosvm IOMMU mode for this device.";
+            };
+            mmioBase = mkOption {
+              type = nullOr ints.unsigned;
+              default = null;
+              description = ''
+                Exact guest physical address for a single-region Crosvm platform device.
+                Requires a Crosvm build with the Ghaf `mmio-base` extension.
+              '';
+            };
+            mapEarly = mkOption {
+              type = bool;
+              default = false;
+              description = ''
+                Map this Crosvm platform device before guest execution starts.
+                Requires a Crosvm build with the Ghaf `map-early` extension.
+              '';
+            };
+          };
         };
-      });
+      }));
     };
 
     vsock.cid = mkOption {
@@ -584,10 +684,11 @@ in
         description = ''
           Enable GUI support.
 
-          MicroVMs with graphics are intended for the interactive
-          use-case. They cannot be started through systemd jobs.
-
-          The display backend is chosen by `microvm.graphics.backend`.
+          The graphics backend is chosen by `microvm.graphics.backend`.
+          The `gtk` and `cocoa` backends are intended for the interactive
+          use-case and cannot be started through systemd jobs.
+          The `headless` backend can be started through a systemd job
+          as it does not open a host window.
         '';
       };
 
@@ -599,7 +700,7 @@ in
       };
 
       backend = mkOption {
-        type = types.enum [ "gtk" "cocoa" ];
+        type = types.enum [ "gtk" "cocoa" "headless" ];
         default = if pkgs.stdenv.hostPlatform.isDarwin then "cocoa" else "gtk";
         defaultText = lib.literalExpression ''if pkgs.stdenv.hostPlatform.isDarwin then "cocoa" else "gtk"'';
         description = ''
@@ -614,6 +715,23 @@ in
         default = "${hostName}-gpu.sock";
         description = ''
           Path of vhost-user socket
+        '';
+      };
+
+      vulkan = mkOption {
+        type = with types; nullOr (enum [ "venus" "drm_native_context" ]);
+        default = null;
+        description = ''
+          QEMU Vulkan translation protocol to use for enabling virtio-gpu Vulkan support.
+        '';
+      };
+
+      hostmem = mkOption {
+        type = types.str;
+        default = "256M";
+        description = ''
+          Size of the QEMU virtio-gpu host memory window, typically between 256M and 8G.
+          The value must include a unit suffix (M or G).
         '';
       };
     };
@@ -784,6 +902,41 @@ in
       type = with types; listOf str;
       default = [];
       description = "Extra arguments to pass to crosvm.";
+    };
+
+    crosvm.deviceTreeOverlays = mkOption {
+      type = with types; listOf str;
+      default = [];
+      description = "Device-tree overlay filenames passed to Crosvm.";
+    };
+
+    crosvm.memoryBase = mkOption {
+      type = with types; nullOr ints.unsigned;
+      default = null;
+      description = ''
+        Base guest physical address of Crosvm RAM.
+        Requires a Crosvm build with the Ghaf `--mem base` extension.
+      '';
+    };
+
+    crosvm.platformMmio = mkOption {
+      type = with types; nullOr (submodule {
+        options = {
+          base = mkOption {
+            type = ints.unsigned;
+            description = "Base guest physical address of the Crosvm platform MMIO aperture.";
+          };
+          size = mkOption {
+            type = ints.positive;
+            description = "Size in bytes of the Crosvm platform MMIO aperture.";
+          };
+        };
+      });
+      default = null;
+      description = ''
+        Explicit Crosvm platform MMIO aperture.
+        Requires a Crosvm build with the Ghaf `--platform-mmio` extension.
+      '';
     };
 
     crosvm.pivotRoot = mkOption {
@@ -963,6 +1116,15 @@ in
       '';
     };
 
+    virtiofsd.warnOnIgnoredExtraArgs = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Warn about `extraArgs` that have no effect because a `dax = true`
+        share on crosvm runs no virtiofsd (see `microvm.shares.*.dax`).
+      '';
+    };
+
     virtiofsd.package = mkOption {
       description = "The virtiofsd package to use.";
       type = types.package;
@@ -1004,25 +1166,19 @@ in
       description = ''
         Flags to pass to mkfs.erofs
 
-        Omit `"-Efragments"` and `"-Ededupe"` to enable multi-threading.
+        `"-Ededupe"` is omitted by default because it forces single-threaded, slower builds.
+        Add it back if you prefer smaller images over fast, multi-threaded builds.
       '';
       default =
         [ "-zlz4hc" ]
         ++
         lib.optional (kernelAtLeast "5.16") "-Eztailpacking"
         ++
-        lib.optionals (kernelAtLeast "6.1") [
-          # not implemented with multi-threading
-          "-Efragments"
-          "-Ededupe"
-        ];
+        lib.optional (kernelAtLeast "6.1") "-Efragments";
       defaultText = lib.literalExpression ''
         [ "-zlz4hc" ]
           ++ lib.optional (kernelAtLeast "5.16") "-Eztailpacking"
-          ++ lib.optionals (kernelAtLeast "6.1") [
-          "-Efragments"
-          "-Ededupe"
-        ]
+          ++ lib.optional (kernelAtLeast "6.1") "-Efragments"
         '';
     };
 
@@ -1032,11 +1188,28 @@ in
       default = [ "-c" "zstd" "-j" "$NIX_BUILD_CORES" ];
     };
 
+    storeDiskDirect = mkOption {
+      type = types.bool;
+      default = builtins.elem config.microvm.hypervisor self-lib.hypervisorsWithStoreDiskDirect;
+      defaultText = lib.literalExpression ''builtins.elem config.microvm.hypervisor ${lib.generators.toPretty { multiline = false; } self-lib.hypervisorsWithStoreDiskDirect}'';
+      description = ''
+        Whether to open the `microvm.storeDisk` image with O_DIRECT,
+        bypassing the host page cache like `microvm.volumes.*.direct`.
+        The guest caches the store disk itself, so the host copy is
+        normally redundant.
+
+        Enabled by default on the hypervisors that support it:
+        ${lib.concatStringsSep ", " self-lib.hypervisorsWithStoreDiskDirect}.
+        Enabling it on any other hypervisor is an error. Set to `false`
+        if the store disk lives on a filesystem without O_DIRECT support.
+      '';
+    };
+
     systemSymlink = mkOption {
       type = types.bool;
       default = !config.microvm.storeOnDisk;
       description = ''
-        Whether to inclcude a symlink of `config.system.build.toplevel` to `share/microvm/system`.
+        Whether to include a symlink of `config.system.build.toplevel` to `share/microvm/system`.
         This is required for commands like `microvm -l` to function but removes reference to the uncompressed store content when using a disk image for the nix store.
       '';
     };
@@ -1061,12 +1234,12 @@ in
 
   config = lib.mkMerge [ {
     microvm.qemu.machine =
-      lib.mkIf (pkgs.stdenv.hostPlatform.system == "x86_64-linux") (
+      lib.mkIf (lib.elem pkgs.stdenv.hostPlatform.system [ "x86_64-linux" ]) (
         lib.mkDefault "microvm"
       );
   } {
     microvm.qemu.machine =
-      lib.mkIf (pkgs.stdenv.hostPlatform.system == "aarch64-linux") (
+      lib.mkIf (lib.elem pkgs.stdenv.hostPlatform.system [ "aarch64-linux" "aarch64-darwin" ]) (
         lib.mkDefault "virt"
       );
   } ];
